@@ -2,7 +2,9 @@
 
 from .contracts import (
     AnnealRecipeRecord,
+    CoilEntryRecord,
     CoilSnapshotRecord,
+    JournalShardEntry,
     OptimisticLockConflict,
     RecipeNotFoundError,
     RecipeRollbackReceipt,
@@ -10,16 +12,19 @@ from .contracts import (
     WalRetractReceipt,
     WalStoreError,
 )
-from .service import CoilSnapshotWalStore
+from .service import CoilSnapshotWalStore, deserialize_tension_state
 
 __all__ = [
     "AnnealRecipeRecord",
+    "CoilEntryRecord",
     "CoilSnapshotRecord",
     "CoilSnapshotWalStore",
+    "JournalShardEntry",
     "OptimisticLockConflict",
     "RecipeNotFoundError",
     "RecipeRollbackReceipt",
     "WalCommitReceipt",
     "WalRetractReceipt",
     "WalStoreError",
+    "deserialize_tension_state",
 ]

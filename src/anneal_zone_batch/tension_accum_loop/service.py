@@ -76,6 +76,17 @@ class TensionAccumLoopService:
         self._states[state.recipe_rev] = state
         self._active_recipe_rev = state.recipe_rev
 
+    def restore_persisted_state(self, state: TensionParameterState) -> None:
+        """Load a WAL-ledger state after process restart without changing the active revision."""
+        self._retired_revs.discard(state.recipe_rev)
+        self._states[state.recipe_rev] = state
+
+    def mark_revision_retired(self, recipe_rev: int) -> None:
+        """Mark a recipe revision as rolled back (restart recovery) and drop its live state."""
+        rev = int(recipe_rev)
+        self._retired_revs.add(rev)
+        self._states.pop(rev, None)
+
     def compute_envelope_gradient(
         self,
         envelope: ShardReductionEnvelope,

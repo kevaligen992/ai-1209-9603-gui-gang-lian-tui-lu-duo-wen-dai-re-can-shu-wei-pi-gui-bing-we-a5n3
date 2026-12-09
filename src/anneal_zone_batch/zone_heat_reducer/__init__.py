@@ -8,8 +8,10 @@ from .contracts import (
 )
 from .service import (
     ZoneHeatReducerService,
+    deserialize_envelope,
     finalize_zone_stats,
     merge_zone_states,
+    serialize_envelope,
     subtract_zone_state,
 )
 
@@ -19,7 +21,9 @@ __all__ = [
     "ZoneFeatureStats",
     "ZoneHeatReducerService",
     "ZoneReductionError",
+    "deserialize_envelope",
     "finalize_zone_stats",
     "merge_zone_states",
+    "serialize_envelope",
     "subtract_zone_state",
 ]

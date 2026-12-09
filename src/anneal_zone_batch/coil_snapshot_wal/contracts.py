@@ -77,3 +77,34 @@ class RecipeRollbackReceipt:
     rolled_back_revs: Tuple[int, ...]
     retracted_commits: int
     affected_coils: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CoilEntryRecord:
+    """Immutable coil-to-entry-recipe binding established when a coil enters the line."""
+
+    coil_id: str
+    entry_recipe_rev: int
+    entry_shard_id: str
+    coil_status: str
+    created_at_ms: int
+    updated_at_ms: int
+
+
+@dataclass(frozen=True)
+class JournalShardEntry:
+    """One append-only commit journal row exposed for ledger replay and reconciliation."""
+
+    seq_id: int
+    idempotency_key: str
+    coil_id: str
+    shard_id: str
+    recipe_rev: int
+    lock_rev_after: int
+    status: str
+    param_json: str
+    reduction_digest: str
+    envelope_json: str = ""
+    admission_json: str = ""
+    coil_entry_rev: int = 0
+    created_at_ms: int = 0

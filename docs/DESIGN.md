@@ -22,10 +22,15 @@ strip_bias_fence    (M5: MAD spike isolation, cross-coil drift gate, stale recip
         |  (also uses M4 contracts)
 coil_snapshot_wal   (M6: SQLite WAL persistence, optimistic lock, idempotency, rollback)
 
+recipe_adjudication (M8: trial zone-coverage gate + per-coil switch/pin rulings)
+
 anneal_parity_check (M7: depends on M1..M5 services for equivalence & O(N) bench probes)
 ```
 
-`coordinator.py` wires `M1..M7` into an end-to-end pipeline, orchestrates cross-module recipe rollbacks (`M6 -> M5 -> M4`), and exposes unified domain operations to `http_api.py` and `cli.py`.
+`coordinator.py` wires `M1..M8` into an end-to-end pipeline, owns a reentrant operation lock that
+serializes compound adjudicate/activate/commit/rollback sections (the HTTP layer is
+`ThreadingHTTPServer`), rebuilds fence/loop ledger state from the WAL on construction, and exposes
+unified domain operations to `http_api.py` and `cli.py`.
 
 ## 2. Key Design Choices
 
@@ -52,3 +57,11 @@ Sudden thermocouple open-circuit glitches produce transient temperature/flux spi
 - `commit_journal`: append-only shard commit log keyed by unique `idempotency_key` with `COMMITTED`/`RETRACTED` status.
 
 Every write enters `BEGIN IMMEDIATE`, validates `expected_lock_rev`, checks `idempotency_key`, and verifies `recipe_rev` against the active revision. A rollback transitions target revisions cleanly and triggers `coordinator` to purge/isolate invalidated parameter states in `tension_accum_loop` and tighten the version fence in `strip_bias_fence`.
+
+### 2.5 Coil Entry Affinity, Adjudication, and Ledger Replay
+
+The version-switch incident has three distinct correctness boundaries that the original global-active fence conflated:
+
+1. **Entry binding (coil identity)**: `coil_entry_registry` records the recipe revision a coil carried when it entered the furnace. The coordinator routes each commit to the active path or the pinned-entry path before touching the fence/loop/WAL. The pin check is performed under the coordinator lock and re-validated inside the WAL transaction against the registry and recipe status, so a concurrent switch cannot change the routing of an in-furnace coil's supplementary report. Superseded revisions remain pin-admissible; rolled-back revisions do not.
+2. **Activation ruling (coverage gate)**: `recipe_adjudication` reduces trial telemetry to per-zone valid-point counts with the same masking/conditioning path as production, then emits immutable per-coil rulings. Activation with trial data is all-or-nothing: an incomplete zone raises `RecipeReadinessError` before the recipe row, fence, or accumulator changes; the report is persisted for audit.
+3. **Replayable ledger (restart)**: journal rows carry the exact Decimal envelope codec and admission verdict in addition to `param_json`. On restart the coordinator restores rolled-back fence/loop sets and per-revision tension tails from the journal; `reconcile_coil_ledger` re-merges persisted shard envelopes and compares them with a full-coil trial, making the pre-restart release conclusion and ledger vector reproducible. The fourfold scale probe uses a same-size warm-up plus tracemalloc peak ratios to avoid first-run allocator noise.

@@ -40,6 +40,7 @@ class StripBiasFenceService:
             raise BiasFenceError("spike_z_limit must be > 0")
         self._active_recipe_rev = active_recipe_rev
         self._retired_revs: set[int] = set()
+        self._rolled_back_revs: set[int] = set()
         self._baselines: Dict[int, CoilBaselineAnchor] = {}
 
     @property
@@ -54,10 +55,22 @@ class StripBiasFenceService:
     def retired_revs(self) -> Tuple[int, ...]:
         return tuple(sorted(self._retired_revs))
 
+    @property
+    def rolled_back_revs(self) -> Tuple[int, ...]:
+        return tuple(sorted(self._rolled_back_revs))
+
+    def mark_rolled_back(self, recipe_rev: int) -> None:
+        """Record a revision as permanently rolled back (e.g. after WAL restart recovery)."""
+        rev = int(recipe_rev)
+        self._rolled_back_revs.add(rev)
+        self._retired_revs.add(rev)
+
     def activate_recipe_rev(self, recipe_rev: int) -> None:
         if recipe_rev < 1:
             raise BiasFenceError("recipe_rev must be >= 1")
-        if recipe_rev in self._retired_revs:
+        if recipe_rev in self._rolled_back_revs:
+            raise StaleRecipeFenceError(f"recipe_rev={recipe_rev} is rolled back and cannot be re-activated")
+        if recipe_rev in self._retired_revs and recipe_rev != self._active_recipe_rev:
             raise StaleRecipeFenceError(f"recipe_rev={recipe_rev} is retired and cannot be re-activated directly")
         if recipe_rev > self._active_recipe_rev:
             for prev in range(self._active_recipe_rev, recipe_rev):
@@ -70,6 +83,30 @@ class StripBiasFenceService:
                 f"stale or mismatched recipe_rev={recipe_rev}; active_recipe_rev={self._active_recipe_rev}"
             )
 
+    def assert_coil_recipe(
+        self,
+        recipe_rev: int,
+        pinned_entry_rev: int | None = None,
+    ) -> None:
+        """Admit a revision for the global active line or for a coil pinned at furnace entry.
+
+        A superseded entry revision remains usable for in-furnace coil supplementary reports;
+        a revision that was explicitly rolled back is never admissible.
+        """
+        rev = int(recipe_rev)
+        if rev == self._active_recipe_rev and rev not in self._rolled_back_revs:
+            return
+        if (
+            pinned_entry_rev is not None
+            and rev == int(pinned_entry_rev)
+            and rev not in self._rolled_back_revs
+        ):
+            return
+        raise StaleRecipeFenceError(
+            f"stale or mismatched recipe_rev={rev}; active_recipe_rev={self._active_recipe_rev}"
+            f"; pinned_entry_rev={pinned_entry_rev}"
+        )
+
     def rollback_fence(self, target_recipe_rev: int) -> Tuple[int, Tuple[int, ...]]:
         """Block any revision newer than target_recipe_rev and purge stale baseline anchors."""
         if target_recipe_rev < 1:
@@ -80,9 +117,11 @@ class StripBiasFenceService:
         retired_now = list(invalidated)
         for rev in range(target_recipe_rev + 1, max(self._active_recipe_rev, target_recipe_rev) + 1):
             self._retired_revs.add(rev)
+            self._rolled_back_revs.add(rev)
             if rev not in retired_now:
                 retired_now.append(rev)
         self._retired_revs.discard(target_recipe_rev)
+        self._rolled_back_revs.discard(target_recipe_rev)
         self._active_recipe_rev = target_recipe_rev
         return target_recipe_rev, tuple(sorted(set(retired_now)))
 
@@ -90,13 +129,14 @@ class StripBiasFenceService:
         self,
         samples: Iterable[StripTelemetrySample],
         check_recipe_rev: bool = True,
+        pinned_entry_rev: int | None = None,
     ) -> SpikeIsolationReport:
         """Screen active readings per zone using robust median/MAD and quarantine spike glitches."""
         sample_list = list(samples)
         if check_recipe_rev:
             for item in sample_list:
                 if not item.is_dummy_gap:
-                    self.assert_active_recipe(item.recipe_rev)
+                    self.assert_coil_recipe(item.recipe_rev, pinned_entry_rev)
 
         by_zone_temps: Dict[str, List[float]] = {z: [] for z in VALID_ZONES}
         by_zone_flux: Dict[str, List[float]] = {z: [] for z in VALID_ZONES}
@@ -174,9 +214,10 @@ class StripBiasFenceService:
         envelope: ShardReductionEnvelope,
         prev_param_state: TensionParameterState | None = None,
         next_param_state: TensionParameterState | None = None,
+        pinned_entry_rev: int | None = None,
     ) -> DriftGateDecision:
         """Validate recipe currency and cross-coil temperature/stress drift against baseline."""
-        self.assert_active_recipe(envelope.recipe_rev)
+        self.assert_coil_recipe(envelope.recipe_rev, pinned_entry_rev)
         baseline = self._baselines.get(envelope.recipe_rev)
 
         max_temp_drift = 0.0

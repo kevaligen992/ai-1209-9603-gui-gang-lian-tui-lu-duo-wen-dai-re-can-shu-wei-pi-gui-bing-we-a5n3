@@ -7,14 +7,16 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from anneal_zone_batch.strip_bias_fence.contracts import StaleRecipeFenceError
 from anneal_zone_batch.tension_accum_loop.contracts import TensionParameterState
 
 from .contracts import (
     AnnealRecipeRecord,
+    CoilEntryRecord,
     CoilSnapshotRecord,
+    JournalShardEntry,
     OptimisticLockConflict,
     RecipeNotFoundError,
     RecipeRollbackReceipt,
@@ -56,6 +58,10 @@ def _deserialize_state(payload: str) -> TensionParameterState:
     )
 
 
+# Public alias for ledger replay layers.
+deserialize_tension_state = _deserialize_state
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS anneal_recipes (
     recipe_rev INTEGER PRIMARY KEY,
@@ -88,9 +94,36 @@ CREATE TABLE IF NOT EXISTS commit_journal (
     status TEXT NOT NULL,
     param_json TEXT NOT NULL,
     reduction_digest TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    envelope_json TEXT NOT NULL DEFAULT '',
+    admission_json TEXT NOT NULL DEFAULT '',
+    coil_entry_rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS coil_entry_registry (
+    coil_id TEXT PRIMARY KEY,
+    entry_recipe_rev INTEGER NOT NULL,
+    entry_shard_id TEXT NOT NULL DEFAULT '',
+    coil_status TEXT NOT NULL DEFAULT 'IN_FURNACE',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recipe_adjudications (
+    recipe_rev INTEGER PRIMARY KEY,
+    activation_allowed INTEGER NOT NULL,
+    report_json TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_commit_journal_coil_seq
+    ON commit_journal(coil_id, seq_id);
+CREATE INDEX IF NOT EXISTS idx_commit_journal_rev_seq
+    ON commit_journal(recipe_rev, seq_id);
 """
+
+_JOURNAL_MIGRATION_COLUMNS = (
+    ("envelope_json", "TEXT NOT NULL DEFAULT ''"),
+    ("admission_json", "TEXT NOT NULL DEFAULT ''"),
+    ("coil_entry_rev", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 class CoilSnapshotWalStore:
@@ -119,14 +152,23 @@ class CoilSnapshotWalStore:
             mode_row = cur.execute("PRAGMA journal_mode=WAL").fetchone()
             mode = str(mode_row[0]).lower() if mode_row else "unknown"
             cur.execute("PRAGMA synchronous=NORMAL")
+            cur.execute("PRAGMA busy_timeout=5000")
             cur.execute("PRAGMA foreign_keys=ON")
             cur.executescript(_SCHEMA_SQL)
+            self._migrate_journal_columns_unlocked(cur)
             if cur.execute("SELECT COUNT(*) FROM anneal_recipes").fetchone()[0] == 0:
                 cur.execute(
                     "INSERT INTO anneal_recipes VALUES (1, 820.0, 850.0, 610.0, 24.0, 'ACTIVE', ?)",
                     (_now_ms(),),
                 )
             return mode
+
+    def _migrate_journal_columns_unlocked(self, cur: sqlite3.Cursor) -> None:
+        """Add columns introduced by the coil-affinity/ledger-replay layer to older DB files."""
+        existing = {str(row["name"]) for row in cur.execute("PRAGMA table_info(commit_journal)").fetchall()}
+        for column, declaration in _JOURNAL_MIGRATION_COLUMNS:
+            if column not in existing:
+                cur.execute(f"ALTER TABLE commit_journal ADD COLUMN {column} {declaration}")
 
     def _active_rev_unlocked(self) -> int:
         row = self._conn.execute(
@@ -242,8 +284,16 @@ class CoilSnapshotWalStore:
         expected_lock_rev: int,
         param_state: TensionParameterState,
         reduction_digest: str,
+        envelope_json: str = "",
+        admission_json: str = "",
+        coil_entry_rev: int = 0,
     ) -> WalCommitReceipt:
-        """Persist coil state atomically under BEGIN IMMEDIATE, idempotency, and optimistic locking."""
+        """Persist coil state atomically under BEGIN IMMEDIATE, idempotency, and optimistic locking.
+
+        When ``coil_entry_rev`` equals ``param_state.recipe_rev`` and the coil is bound to that
+        entry revision (a superseded but not rolled-back recipe), the write is admitted as a
+        pinned in-furnace-coil supplementary report even while a newer recipe is globally active.
+        """
         if not idempotency_key.strip():
             raise WalStoreError("idempotency_key must be non-empty")
         now = _now_ms()
@@ -266,10 +316,32 @@ class CoilSnapshotWalStore:
                     )
 
                 active_rev = self._active_rev_unlocked()
+                pinned_rev = int(coil_entry_rev or 0)
+                pinned_admitted = False
                 if param_state.recipe_rev != active_rev:
-                    raise StaleRecipeFenceError(
-                        f"WAL commit rejected: recipe_rev={param_state.recipe_rev} != active_rev={active_rev}"
-                    )
+                    if pinned_rev and pinned_rev == param_state.recipe_rev:
+                        entry_row = self._conn.execute(
+                            "SELECT entry_recipe_rev FROM coil_entry_registry WHERE coil_id = ?",
+                            (coil_id,),
+                        ).fetchone()
+                        recipe_row = self._conn.execute(
+                            "SELECT status FROM anneal_recipes WHERE recipe_rev = ?",
+                            (pinned_rev,),
+                        ).fetchone()
+                        if (
+                            entry_row is not None
+                            and int(entry_row["entry_recipe_rev"]) == pinned_rev
+                            and recipe_row is not None
+                            and str(recipe_row["status"]) != "ROLLED_BACK"
+                        ):
+                            pinned_admitted = True
+                    if not pinned_admitted:
+                        raise StaleRecipeFenceError(
+                            f"WAL commit rejected: recipe_rev={param_state.recipe_rev} != "
+                            f"active_rev={active_rev}"
+                            + (f" (pinned_entry_rev={pinned_rev})" if pinned_rev else "")
+                        )
+
                 snap = self._conn.execute(
                     "SELECT lock_rev FROM coil_accum_snapshots WHERE coil_id = ?", (coil_id,)
                 ).fetchone()
@@ -283,11 +355,14 @@ class CoilSnapshotWalStore:
                 self._upsert_snapshot_unlocked(coil_id, next_lock, param_state, reduction_digest, now)
                 self._conn.execute(
                     "INSERT INTO commit_journal (idempotency_key, coil_id, shard_id, recipe_rev, "
-                    "lock_rev_after, status, param_json, reduction_digest, created_at_ms) "
-                    "VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, ?)",
+                    "lock_rev_after, status, param_json, reduction_digest, created_at_ms, "
+                    "envelope_json, admission_json, coil_entry_rev) "
+                    "VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, ?, ?, ?, ?)",
                     (
                         idempotency_key, coil_id, shard_id, param_state.recipe_rev,
                         next_lock, _serialize_state(param_state), reduction_digest, now,
+                        envelope_json or "", admission_json or "",
+                        pinned_rev if pinned_admitted else 0,
                     ),
                 )
                 self._conn.execute("COMMIT")
@@ -388,3 +463,198 @@ class CoilSnapshotWalStore:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    # ------------------------------------------------------------------
+    # Coil entry affinity, activation adjudications, and ledger replay
+    # ------------------------------------------------------------------
+
+    def register_coil_entry(
+        self,
+        coil_id: str,
+        entry_recipe_rev: int,
+        entry_shard_id: str = "",
+        coil_status: str = "IN_FURNACE",
+    ) -> CoilEntryRecord:
+        """Bind a coil to the recipe revision active when it entered the furnace.
+
+        The entry revision is immutable on first registration; repeated calls are idempotent and
+        may only refresh the operational status / entry shard label.
+        """
+        if not coil_id.strip():
+            raise WalStoreError("coil_id must be non-empty")
+        if int(entry_recipe_rev) < 1:
+            raise WalStoreError("entry_recipe_rev must be >= 1")
+        now = _now_ms()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO coil_entry_registry
+                    (coil_id, entry_recipe_rev, entry_shard_id, coil_status,
+                     created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(coil_id) DO UPDATE SET
+                    coil_status = excluded.coil_status,
+                    entry_shard_id = CASE
+                        WHEN excluded.entry_shard_id = '' THEN coil_entry_registry.entry_shard_id
+                        ELSE excluded.entry_shard_id
+                    END,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (coil_id, int(entry_recipe_rev), entry_shard_id, coil_status, now, now),
+            )
+            record = self.get_coil_entry(coil_id)
+        if record is None:  # pragma: no cover - defensive
+            raise WalStoreError(f"failed to register coil entry for {coil_id}")
+        return record
+
+    def update_coil_status(self, coil_id: str, coil_status: str) -> Optional[CoilEntryRecord]:
+        """Update a coil's furnace lifecycle status (e.g. RELEASED after exit)."""
+        now = _now_ms()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE coil_entry_registry SET coil_status = ?, updated_at_ms = ? WHERE coil_id = ?",
+                (coil_status, now, coil_id),
+            )
+        return self.get_coil_entry(coil_id)
+
+    def get_coil_entry(self, coil_id: str) -> Optional[CoilEntryRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM coil_entry_registry WHERE coil_id = ?", (coil_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return CoilEntryRecord(
+            coil_id=str(row["coil_id"]),
+            entry_recipe_rev=int(row["entry_recipe_rev"]),
+            entry_shard_id=str(row["entry_shard_id"] or ""),
+            coil_status=str(row["coil_status"]),
+            created_at_ms=int(row["created_at_ms"]),
+            updated_at_ms=int(row["updated_at_ms"]),
+        )
+
+    def list_coil_entries(self, coil_status: Optional[str] = None) -> Tuple[CoilEntryRecord, ...]:
+        with self._lock:
+            if coil_status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM coil_entry_registry ORDER BY created_at_ms, coil_id"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM coil_entry_registry WHERE coil_status = ? "
+                    "ORDER BY created_at_ms, coil_id",
+                    (coil_status,),
+                ).fetchall()
+        return tuple(
+            CoilEntryRecord(
+                coil_id=str(r["coil_id"]),
+                entry_recipe_rev=int(r["entry_recipe_rev"]),
+                entry_shard_id=str(r["entry_shard_id"] or ""),
+                coil_status=str(r["coil_status"]),
+                created_at_ms=int(r["created_at_ms"]),
+                updated_at_ms=int(r["updated_at_ms"]),
+            )
+            for r in rows
+        )
+
+    def list_recipe_records(self) -> Tuple[AnnealRecipeRecord, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM anneal_recipes ORDER BY recipe_rev ASC"
+            ).fetchall()
+        return tuple(
+            AnnealRecipeRecord(
+                recipe_rev=int(r["recipe_rev"]),
+                heating_target_c=float(r["heating_target_c"]),
+                soaking_target_c=float(r["soaking_target_c"]),
+                slow_cool_target_c=float(r["slow_cool_target_c"]),
+                nominal_tension_mpa=float(r["nominal_tension_mpa"]),
+                status=str(r["status"]),
+                created_at_ms=int(r["created_at_ms"]),
+            )
+            for r in rows
+        )
+
+    def get_recipe_status(self, recipe_rev: int) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM anneal_recipes WHERE recipe_rev = ?", (int(recipe_rev),)
+            ).fetchone()
+        return str(row["status"]) if row is not None else None
+
+    def save_adjudication(self, recipe_rev: int, activation_allowed: bool, report: Mapping[str, Any]) -> None:
+        """Persist a recipe activation adjudication report so the ruling survives restart."""
+        now = _now_ms()
+        payload = json.dumps(report, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO recipe_adjudications (recipe_rev, activation_allowed, report_json, created_at_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(recipe_rev) DO UPDATE SET
+                    activation_allowed = excluded.activation_allowed,
+                    report_json = excluded.report_json,
+                    created_at_ms = excluded.created_at_ms
+                """,
+                (int(recipe_rev), 1 if activation_allowed else 0, payload, now),
+            )
+
+    def get_adjudication(self, recipe_rev: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT report_json, activation_allowed FROM recipe_adjudications WHERE recipe_rev = ?",
+                (int(recipe_rev),),
+            ).fetchone()
+        if row is None:
+            return None
+        report = json.loads(str(row["report_json"]))
+        report.setdefault("activation_allowed", bool(int(row["activation_allowed"])))
+        return report
+
+    def list_journal_shards(self, coil_id: Optional[str] = None) -> Tuple[JournalShardEntry, ...]:
+        """Return journal rows in append order, optionally filtered to one coil."""
+        with self._lock:
+            if coil_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM commit_journal ORDER BY seq_id ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM commit_journal WHERE coil_id = ? ORDER BY seq_id ASC",
+                    (coil_id,),
+                ).fetchall()
+        return tuple(
+            JournalShardEntry(
+                seq_id=int(r["seq_id"]),
+                idempotency_key=str(r["idempotency_key"]),
+                coil_id=str(r["coil_id"]),
+                shard_id=str(r["shard_id"]),
+                recipe_rev=int(r["recipe_rev"]),
+                lock_rev_after=int(r["lock_rev_after"]),
+                status=str(r["status"]),
+                param_json=str(r["param_json"]),
+                reduction_digest=str(r["reduction_digest"]),
+                envelope_json=str(r["envelope_json"] or ""),
+                admission_json=str(r["admission_json"] or ""),
+                coil_entry_rev=int(r["coil_entry_rev"] or 0),
+                created_at_ms=int(r["created_at_ms"]),
+            )
+            for r in rows
+        )
+
+    def latest_committed_param_by_rev(self) -> Dict[int, TensionParameterState]:
+        """Rebuild the per-revision tension ledger tail from the newest COMMITTED journal row."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT j.recipe_rev AS recipe_rev, j.param_json AS param_json
+                FROM commit_journal j
+                JOIN (
+                    SELECT recipe_rev, MAX(seq_id) AS max_seq
+                    FROM commit_journal
+                    WHERE status = 'COMMITTED'
+                    GROUP BY recipe_rev
+                ) latest ON j.seq_id = latest.max_seq
+                """
+            ).fetchall()
+        return {int(r["recipe_rev"]): _deserialize_state(str(r["param_json"])) for r in rows}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from decimal import Decimal, localcontext
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 from anneal_zone_batch.furnace_strip_feed.contracts import VALID_ZONES
 from anneal_zone_batch.thermal_pad_filter.contracts import ConditionedSample
@@ -19,6 +19,99 @@ from .contracts import (
 
 _PREC = 60
 _MIN_WEIGHT = Decimal("1e-18")
+ENVELOPE_CODEC_FORMAT = "anneal-envelope/v1"
+
+
+def serialize_envelope(envelope: ShardReductionEnvelope) -> Dict[str, Any]:
+    """Serialize a reduction envelope (including Decimal moments) for WAL persistence."""
+    zones_payload: Dict[str, Any] = {}
+    stats_payload: Dict[str, Any] = {}
+    for zone in VALID_ZONES:
+        state = envelope.zone_states.get(zone)
+        if state is None:
+            continue
+        zones_payload[zone] = {
+            "active_count": state.active_count,
+            "masked_count": state.masked_count,
+            "weight_sum": str(state.weight_sum),
+            "anchor_temp_c": str(state.anchor_temp_c),
+            "temp_m1": str(state.temp_m1),
+            "temp_m2": str(state.temp_m2),
+            "flux_sum": str(state.flux_sum),
+            "flux_sq_sum": str(state.flux_sq_sum),
+            "tension_sum": str(state.tension_sum),
+            "stress_sum": str(state.stress_sum),
+            "has_anchor": state.has_anchor,
+        }
+        stat = envelope.zone_stats.get(zone)
+        if stat is not None:
+            stats_payload[zone] = {
+                "zone_code": stat.zone_code,
+                "active_count": stat.active_count,
+                "masked_count": stat.masked_count,
+                "total_weight": stat.total_weight,
+                "mean_temp_c": stat.mean_temp_c,
+                "temp_variance_c2": stat.temp_variance_c2,
+                "mean_flux_kw_m2": stat.mean_flux_kw_m2,
+                "flux_rms_kw_m2": stat.flux_rms_kw_m2,
+                "mean_tension_mpa": stat.mean_tension_mpa,
+                "mean_residual_stress_mpa": stat.mean_residual_stress_mpa,
+                "degenerate": stat.degenerate,
+            }
+    return {
+        "format": ENVELOPE_CODEC_FORMAT,
+        "shard_ids": list(envelope.shard_ids),
+        "recipe_rev": envelope.recipe_rev,
+        "total_active": envelope.total_active,
+        "total_masked": envelope.total_masked,
+        "reduction_digest": envelope.reduction_digest,
+        "zone_states": zones_payload,
+        "zone_stats": stats_payload,
+    }
+
+
+def deserialize_envelope(payload: Mapping[str, Any]) -> ShardReductionEnvelope:
+    """Rebuild a reduction envelope persisted by :func:`serialize_envelope`."""
+    states: Dict[str, ZoneAccumulatorState] = {}
+    for zone, raw in (payload.get("zone_states") or {}).items():
+        states[zone] = ZoneAccumulatorState(
+            zone_code=str(zone),
+            active_count=int(raw.get("active_count", 0)),
+            masked_count=int(raw.get("masked_count", 0)),
+            weight_sum=Decimal(str(raw.get("weight_sum", "0"))),
+            anchor_temp_c=Decimal(str(raw.get("anchor_temp_c", "0"))),
+            temp_m1=Decimal(str(raw.get("temp_m1", "0"))),
+            temp_m2=Decimal(str(raw.get("temp_m2", "0"))),
+            flux_sum=Decimal(str(raw.get("flux_sum", "0"))),
+            flux_sq_sum=Decimal(str(raw.get("flux_sq_sum", "0"))),
+            tension_sum=Decimal(str(raw.get("tension_sum", "0"))),
+            stress_sum=Decimal(str(raw.get("stress_sum", "0"))),
+            has_anchor=bool(raw.get("has_anchor", False)),
+        )
+    stats: Dict[str, ZoneFeatureStats] = {}
+    for zone, raw in (payload.get("zone_stats") or {}).items():
+        stats[zone] = ZoneFeatureStats(
+            zone_code=str(zone),
+            active_count=int(raw.get("active_count", 0)),
+            masked_count=int(raw.get("masked_count", 0)),
+            total_weight=float(raw.get("total_weight", 0.0)),
+            mean_temp_c=float(raw.get("mean_temp_c", 0.0)),
+            temp_variance_c2=float(raw.get("temp_variance_c2", 0.0)),
+            mean_flux_kw_m2=float(raw.get("mean_flux_kw_m2", 0.0)),
+            flux_rms_kw_m2=float(raw.get("flux_rms_kw_m2", 0.0)),
+            mean_tension_mpa=float(raw.get("mean_tension_mpa", 0.0)),
+            mean_residual_stress_mpa=float(raw.get("mean_residual_stress_mpa", 0.0)),
+            degenerate=bool(raw.get("degenerate", True)),
+        )
+    return ShardReductionEnvelope(
+        shard_ids=tuple(payload.get("shard_ids") or ()),
+        recipe_rev=int(payload.get("recipe_rev", 1)),
+        zone_states=states,
+        zone_stats=stats,
+        total_active=int(payload.get("total_active", 0)),
+        total_masked=int(payload.get("total_masked", 0)),
+        reduction_digest=str(payload.get("reduction_digest", "")),
+    )
 
 
 def _shift_moments(state: ZoneAccumulatorState, target_anchor: Decimal) -> Tuple[Decimal, Decimal]:

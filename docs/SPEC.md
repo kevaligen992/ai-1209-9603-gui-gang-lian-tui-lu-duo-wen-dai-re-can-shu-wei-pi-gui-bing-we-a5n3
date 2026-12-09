@@ -53,8 +53,41 @@ Canonical sorting by this 4-tuple ensures deterministic reduction order regardle
 
 ## 3. Concurrency, Idempotency & Rollback Contracts
 
-- **SQLite WAL Store**: Uses `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `BEGIN IMMEDIATE` write transactions.
+- **SQLite WAL Store**: Uses `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA busy_timeout=5000`, and `BEGIN IMMEDIATE` write transactions.
 - **Optimistic Concurrency**: `commit_coil_shard` checks `expected_lock_rev` against stored `lock_rev`; mismatches raise `OptimisticLockConflict` without partial writes.
 - **Idempotency**: Duplicate `idempotency_key` submissions return the recorded commit result (`deduplicated=True`) without mutating accumulators or incrementing `lock_rev`.
 - **Late-Shard Retraction**: `retract_coil_shard` marks the target journal entry `RETRACTED` and deterministically recomputes coil state from active remaining shards.
 - **Cross-Module Recipe Rollback**: Rolling back to `target_recipe_rev` invalidates newer revisions in the WAL store, clears/isolates stale revision states in the tension accumulator loop, and updates the active revision fence in `strip_bias_fence`.
+
+## 4. Recipe Switch, Coil Affinity & Ledger Reconciliation
+
+### 4.1 Coil Entry Recipe Binding
+
+- Every coil is bound to the recipe revision active at furnace entry, persisted in `coil_entry_registry(coil_id PRIMARY KEY, entry_recipe_rev, entry_shard_id, coil_status, ...)`. The entry revision is immutable on first registration; repeated registration is idempotent.
+- A commit payload is routed by the coordinator under a coordinator-wide reentrant lock:
+  - payload revision == globally `ACTIVE` revision → **active path** (legacy strict fence + WAL gate);
+  - payload revision == the coil's bound `entry_recipe_rev` (or an explicit `coil_entry_rev`) and that recipe row exists with status `ACTIVE`/`SUPERSEDED` (never `ROLLED_BACK`) → **pinned-entry path**: pin-aware fence checks, per-revision tension isolation, and a WAL commit admitted with `coil_entry_rev` set even though a newer revision is globally active;
+  - otherwise → the legacy `StaleRecipeFenceError` / HTTP 409 path. Pinning never admits an unbound or rolled-back revision.
+- The bias fence distinguishes superseded-by-promotion revisions (usable as pins) from explicitly rolled-back revisions (permanently blocked, including after restart recovery).
+
+### 4.2 Activation Readiness Adjudication
+
+- `RecipeActivationAdjudicator.assess_zone_coverage` counts effective valid points (`mask_flag == 1` and `effective_weight > 0`) per zone from the trial telemetry after intake dummy classification and conditioning. A target revision is `activation_allowed` iff every `heating`/`soaking`/`slow_cool` zone has at least `recipe_activation_min_points` (default 1) valid points.
+- Rulings per coil: in-furnace/registered coils → `PIN_ENTRY_RECIPE` with `effective_recipe_rev = entry_recipe_rev`; waiting/not-entered/unknown roster coils → `SWITCH_TO_NEW_RECIPE` when coverage passes, else `BLOCKED_COVERAGE`; a coil already bound to the target → `ALREADY_TARGET_RECIPE`.
+- `activate_recipe(..., trial_records=..., coil_roster=...)` runs the gate before any WAL/fence/loop mutation and raises `RecipeReadinessError` (a `ValueError`) when coverage is incomplete; the adjudication report is persisted in `recipe_adjudications`.
+
+### 4.3 Shuffled Batch Parity & Ledger Replay
+
+- Each committed journal row persists `envelope_json` (the merged per-commit `ZoneAccumulatorState` Decimal moments + finalized stats, via `serialize_envelope`) and `admission_json` (the release verdict, route, isolated count, digest, and parameter vector).
+- `reconcile_coil_ledger(coil_id, records=None)` replays `COMMITTED` rows in `seq_id` order, merges persisted envelopes per recipe revision with the associative reducer, compares the coil snapshot vector/step count against the latest journal `param_json`, and — when full coil records are supplied — compares the cumulative batched envelope against one whole-coil trial within `abs_tol=1e-11`, `rel_tol=1e-10` (digest equality expected for clean data).
+- `verify_coil_shuffled_parity` merges per-batch envelopes in arrival order and a deterministic shuffled order and requires both to match the full-coil reference.
+
+### 4.4 Restart & Rollback Reproducibility
+
+- Opening a coordinator on an existing file DB rebuilds the fence's rolled-back revision set from `anneal_recipes.status='ROLLED_BACK'`, retires those revisions in the tension loop, and restores each recipe revision's tension tail from the newest `COMMITTED` journal `param_json`.
+- After rollback and restart, the original per-coil snapshot parameter vector, cumulative reduction digest, and `COMMITTED` admission history are reproduced byte-for-byte (float JSON/SQLite round-trip) and the rolled-back revision remains blocked.
+
+### 4.5 Scaling Budget
+
+- `AnnealParityCheckService.run_scale_budget(base_items=200, scale=4, time_limit_factor=8, memory_limit_factor=4)` measures a same-size warm-up plus a traced steady-state pipeline run at N and 4N (tracemalloc peak KB). The fourfold-point run must satisfy `time_ratio <= 8` and `memory_ratio <= 4`; the coordinator exposes `run_scale_budget`, the CLI `scale-budget`/`scale-check`/`scale` subcommand, and `POST /api/v1/scale-budget`.
+

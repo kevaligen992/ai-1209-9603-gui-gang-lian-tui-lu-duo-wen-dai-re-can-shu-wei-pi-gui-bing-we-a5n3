@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import random
 import time
@@ -21,6 +22,7 @@ from .contracts import (
     BenchSamplePoint,
     ParityAuditReport,
     ParityModeDelta,
+    ScaleBudgetReport,
     ScalingBenchReport,
 )
 
@@ -271,4 +273,185 @@ class AnnealParityCheckService:
             size_ratio_last_to_first=round(size_ratio, 3),
             linear_scaling_ok=linear_ok,
             peak_memory_kb=round(max_peak_kb, 2),
+        )
+
+    def compare_envelopes(
+        self,
+        ref_env: ShardReductionEnvelope,
+        cand_env: ShardReductionEnvelope,
+        abs_tol: float = 1e-11,
+        rel_tol: float = 1e-10,
+        mode_name: str = "candidate",
+    ) -> dict:
+        """Compare two reduction envelopes field-by-field and return a verdict dictionary."""
+        max_abs = 0.0
+        max_rel = 0.0
+        mismatches: List[str] = []
+        for zone in VALID_ZONES:
+            r_st = ref_env.zone_stats[zone]
+            c_st = cand_env.zone_stats[zone]
+            if r_st.active_count != c_st.active_count:
+                mismatches.append(
+                    f"{mode_name}:{zone} active_count {c_st.active_count} != {r_st.active_count}"
+                )
+            pairs = (
+                ("total_weight", r_st.total_weight, c_st.total_weight),
+                ("mean_temp_c", r_st.mean_temp_c, c_st.mean_temp_c),
+                ("temp_variance_c2", r_st.temp_variance_c2, c_st.temp_variance_c2),
+                ("mean_flux_kw_m2", r_st.mean_flux_kw_m2, c_st.mean_flux_kw_m2),
+                ("flux_rms_kw_m2", r_st.flux_rms_kw_m2, c_st.flux_rms_kw_m2),
+                ("mean_tension_mpa", r_st.mean_tension_mpa, c_st.mean_tension_mpa),
+                ("mean_residual_stress_mpa", r_st.mean_residual_stress_mpa, c_st.mean_residual_stress_mpa),
+            )
+            for field_name, ref_v, cand_v in pairs:
+                diff = abs(cand_v - ref_v)
+                denom = max(abs(ref_v), abs(cand_v), 1e-18)
+                rel = diff / denom
+                max_abs = max(max_abs, diff)
+                max_rel = max(max_rel, rel)
+                if diff > abs_tol and rel > rel_tol:
+                    mismatches.append(
+                        f"{mode_name}:{zone}.{field_name} diff={diff:.3e} rel={rel:.3e}"
+                    )
+        digest_matched = ref_env.reduction_digest == cand_env.reduction_digest
+        return {
+            "mode": mode_name,
+            "max_abs_diff": max_abs,
+            "max_rel_diff": max_rel,
+            "digest_matched": digest_matched,
+            "passed": not mismatches and digest_matched,
+            "mismatches": mismatches,
+        }
+
+    def _reduce_shard_batch(
+        self,
+        batch: Sequence[StripTelemetrySample | dict],
+        shard_prefix: str,
+        micro_batch_size: int = 8,
+        recipe_rev: int = 1,
+    ) -> ShardReductionEnvelope:
+        """Reduce one out-of-order coil batch through intake/fence/condition/reducer."""
+        policy = IntakePolicy(micro_batch_size=micro_batch_size)
+        intake = self._feed.ingest_and_slice(batch, policy=policy, shard_prefix=shard_prefix)
+        fence = StripBiasFenceService(active_recipe_rev=recipe_rev)
+        envelopes: List[ShardReductionEnvelope] = []
+        for sl in intake.slices:
+            screened = fence.isolate_thermocouple_spikes(sl.samples, check_recipe_rev=False)
+            conditioned, _ = self._pad_filter.condition_batch(screened.cleaned_samples)
+            envelopes.append(
+                self._reducer.reduce_samples(conditioned, shard_id=sl.shard_id, recipe_rev=sl.recipe_rev)
+            )
+        return self._reducer.merge_envelopes(envelopes)
+
+    @staticmethod
+    def _record_recipe_rev(record: StripTelemetrySample | dict, default: int = 1) -> int:
+        if isinstance(record, dict):
+            return int(record.get("recipe_rev", default))
+        return int(getattr(record, "recipe_rev", default))
+
+    def verify_shard_batches_parity(
+        self,
+        shard_batches: Sequence[Sequence[StripTelemetrySample | dict]],
+        full_records: Sequence[StripTelemetrySample | dict] | None = None,
+        micro_batch_size: int = 8,
+        abs_tol: float = 1e-11,
+        rel_tol: float = 1e-10,
+        seed: int = 17,
+    ) -> dict:
+        """Verify out-of-order coil batches merge to the same steady-state as one full-coil trial."""
+        batches = [list(batch) for batch in shard_batches]
+        all_records = list(full_records) if full_records is not None else [
+            record for batch in batches for record in batch
+        ]
+        recipe_rev = max(
+            (self._record_recipe_rev(record, 1) for record in all_records),
+            default=1,
+        )
+        ref_env, _ref_param = self._run_pipeline(
+            all_records, batch_size=max(1, len(all_records)), recipe_rev=recipe_rev
+        )
+
+        def merge_order(order: Sequence[int], label: str) -> ShardReductionEnvelope:
+            batch_envs = [
+                self._reduce_shard_batch(
+                    batches[bi], shard_prefix=f"coil-batch-{label}-{bi}",
+                    micro_batch_size=micro_batch_size, recipe_rev=recipe_rev,
+                )
+                for bi in order
+            ]
+            return self._reducer.merge_envelopes(batch_envs)
+
+        ordered_env = merge_order(range(len(batches)), "ordered")
+        rng = random.Random(seed)
+        shuffled_order = list(range(len(batches)))
+        rng.shuffle(shuffled_order)
+        shuffled_env = merge_order(shuffled_order, "shuffled")
+
+        ordered_cmp = self.compare_envelopes(ref_env, ordered_env, abs_tol, rel_tol, "batched_arrival")
+        shuffled_cmp = self.compare_envelopes(ref_env, shuffled_env, abs_tol, rel_tol, "batched_shuffled")
+        passed = bool(ordered_cmp["passed"] and shuffled_cmp["passed"])
+        return {
+            "passed": passed,
+            "batch_count": len(batches),
+            "shuffle_order": list(shuffled_order),
+            "reference_digest": ref_env.reduction_digest,
+            "ordered_digest": ordered_env.reduction_digest,
+            "shuffled_digest": shuffled_env.reduction_digest,
+            "ordered": ordered_cmp,
+            "shuffled": shuffled_cmp,
+            "max_abs_diff": max(ordered_cmp["max_abs_diff"], shuffled_cmp["max_abs_diff"]),
+            "max_rel_diff": max(ordered_cmp["max_rel_diff"], shuffled_cmp["max_rel_diff"]),
+            "mismatch_details": tuple(
+                ordered_cmp["mismatches"] + shuffled_cmp["mismatches"]
+            ),
+        }
+
+    def run_scale_budget(
+        self,
+        base_items: int = 200,
+        scale: float = 4.0,
+        time_limit_factor: float = 8.0,
+        memory_limit_factor: float = 4.0,
+        micro_batch_size: int = 16,
+    ) -> ScaleBudgetReport:
+        """Measure the 1x vs ``scale``-fold points budget against time/memory ratio caps."""
+        base_n = max(1, int(base_items))
+        scaled_n = max(base_n + 1, int(round(base_n * scale)))
+
+        def _measure(n: int, seed_offset: int) -> Tuple[float, float, int]:
+            data = generate_coil_telemetry(n, seed=2611 + seed_offset + n, recipe_rev=1)
+            # Same-size untraced warm-up settles lazy allocator/GC state so the measured
+            # window reports steady-state peak memory rather than first-run warm-up noise.
+            self._run_pipeline(data, batch_size=micro_batch_size, recipe_rev=1)
+            gc.collect()
+            tracemalloc.start()
+            t0 = time.perf_counter()
+            env, _ = self._run_pipeline(data, batch_size=micro_batch_size, recipe_rev=1)
+            elapsed_ms = max((time.perf_counter() - t0) * 1000.0, 1e-6)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            gc.collect()
+            return elapsed_ms, peak_bytes / 1024.0, env.total_active
+
+        base_ms, base_kb, base_active = _measure(base_n, 0)
+        scaled_ms, scaled_kb, scaled_active = _measure(scaled_n, 1000)
+        time_ratio = scaled_ms / max(base_ms, 1e-6)
+        memory_ratio = scaled_kb / max(base_kb, 1e-6)
+        within_time = math.isfinite(time_ratio) and time_ratio <= float(time_limit_factor)
+        within_memory = math.isfinite(memory_ratio) and memory_ratio <= float(memory_limit_factor)
+        return ScaleBudgetReport(
+            base_items=base_n,
+            scaled_items=scaled_n,
+            scale=float(scale),
+            base_elapsed_ms=round(base_ms, 3),
+            scaled_elapsed_ms=round(scaled_ms, 3),
+            time_ratio=round(time_ratio, 3),
+            time_limit_factor=float(time_limit_factor),
+            base_peak_memory_kb=round(base_kb, 2),
+            scaled_peak_memory_kb=round(scaled_kb, 2),
+            memory_ratio=round(memory_ratio, 3),
+            memory_limit_factor=float(memory_limit_factor),
+            within_time_budget=within_time,
+            within_memory_budget=within_memory,
+            within_budget=within_time and within_memory,
         )

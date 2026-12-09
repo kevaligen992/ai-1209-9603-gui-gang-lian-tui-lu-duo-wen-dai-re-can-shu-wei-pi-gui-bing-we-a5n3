@@ -56,3 +56,23 @@ class ScalingBenchReport:
     size_ratio_last_to_first: float
     linear_scaling_ok: bool
     peak_memory_kb: float
+
+
+@dataclass(frozen=True)
+class ScaleBudgetReport:
+    """Fourfold-point budget verdict: scaled run must stay within time/memory factor caps."""
+
+    base_items: int
+    scaled_items: int
+    scale: float
+    base_elapsed_ms: float
+    scaled_elapsed_ms: float
+    time_ratio: float
+    time_limit_factor: float
+    base_peak_memory_kb: float
+    scaled_peak_memory_kb: float
+    memory_ratio: float
+    memory_limit_factor: float
+    within_time_budget: bool
+    within_memory_budget: bool
+    within_budget: bool

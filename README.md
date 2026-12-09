@@ -16,11 +16,18 @@ PYTHONPATH=src pytest -q
 # 2. Probe CLI pipelines and benchmarks directly
 PYTHONPATH=src python3 -m anneal_zone_batch.cli demo
 PYTHONPATH=src python3 -m anneal_zone_batch.cli bench --items 400
+PYTHONPATH=src python3 -m anneal_zone_batch.cli scale-budget --items 200
+PYTHONPATH=src python3 -m anneal_zone_batch.cli version-replay
 PYTHONPATH=src python3 -m anneal_zone_batch.cli fault-replay
 
 # 3. Start local stdlib HTTP API server
 PYTHONPATH=src python3 -m anneal_zone_batch.cli serve --host 0.0.0.0 --port 8000
 ```
+
+`scale-budget` verifies the field scaling contract: with measurement points multiplied by 4,
+elapsed time stays within an 8× ratio and tracemalloc peak memory within a 4× ratio.
+`version-replay` (alias `lifecycle`/`replay`) replays the full recipe-switch narrative on a
+temporary file DB with real coordinator restarts and threaded concurrent switch/report traffic.
 
 ## Overview
 
@@ -44,13 +51,39 @@ The pipeline aligns micro-batch feature reduction, residual stress parameter acc
 
 ## HTTP Endpoints
 
-- `GET /healthz`: Liveness and active recipe revision status.
+- `GET /healthz`: Liveness and active recipe revision status (including restored ledger step count/vector).
 - `GET /routes`: Registered endpoint inventory.
-- `POST /api/v1/batches/reduce`: Reduce a batch of strip telemetry samples into conditioned zone heat-flux statistics.
-- `POST /api/v1/coils/commit`: Commit a shard update to SQLite WAL with optimistic lock and idempotency checks.
-- `POST /api/v1/coils/retract`: Retract a previously committed shard and recompute coil snapshot state.
-- `POST /api/v1/recipes/rollback`: Roll back active annealing recipe revision across tension accumulator, bias fence, and WAL snapshot store.
+- `GET /api/v1/coils`: Coil entry bindings with current WAL snapshots.
 - `GET /api/v1/parity`: Execute and report multi-mode parity verification diagnostics.
+- `POST /api/v1/batches/reduce`: Reduce a batch of strip telemetry samples into conditioned zone heat-flux statistics.
+- `POST /api/v1/coils/commit`: Commit a shard update to SQLite WAL with optimistic lock and idempotency checks. Coils bound at entry to a superseded recipe are routed to their pinned entry revision.
+- `POST /api/v1/coils/retract`: Retract a previously committed shard and recompute coil snapshot state.
+- `POST /api/v1/coils/enter` (`/bind`, `/entry`): Register a coil's immutable furnace-entry recipe binding.
+- `POST /api/v1/coils/reconcile` (`/ledger`): Replay committed shard envelopes and reconcile the tension ledger against the cumulative/full-coil steady-state check.
+- `POST /api/v1/coils/parity` (`/trial-parity`): Verify same-coil out-of-order batches against one full-coil trial.
+- `POST /api/v1/recipes/adjudicate` (`/readiness`): Assess per-zone valid measurement coverage in a trial and rule per coil `PIN_ENTRY_RECIPE` / `SWITCH_TO_NEW_RECIPE` / `BLOCKED_COVERAGE`.
+- `POST /api/v1/recipes/activate`: Register/promote a recipe revision; optionally run the trial coverage gate first (`trial_records`, `coil_roster`).
+- `POST /api/v1/recipes/rollback`: Roll back active annealing recipe revision across tension accumulator, bias fence, and WAL snapshot store.
+- `POST /api/v1/scale-budget` (`/scale-check`): Fourfold-point time (≤8×) and peak-memory (≤4×) budget probe.
+
+## Recipe Switch Lifecycle Guarantees
+
+1. **Coil-level recipe affinity**: every coil's first commit (or explicit `/coils/enter`) records
+   `coil_entry_registry.entry_recipe_rev`. While a newer revision is globally active, supplementary
+   reports for an in-furnace coil whose payload carries that entry revision are admitted through the
+   pinned path — fence, tension accumulator, and WAL all isolate the entry revision; the WAL relaxed
+   gate only accepts a pinned rev that is registered and not `ROLLED_BACK`.
+2. **Activation adjudication**: a target revision is activation-ready only when all three zones have
+   enough effective (non-masked, finite, positive-weight) trial points. In-furnace coils keep their
+   entry recipe; waiting coils are switchable only when coverage is complete; incomplete trials
+   block activation and mark waiting coils `BLOCKED_COVERAGE`.
+3. **Restart reconciliation**: the coordinator rebuilds fence rolled-back state and per-revision
+   tension ledger tails from the WAL journal on construction. Each committed shard persists its
+   exact Decimal moment envelope and admission verdict, so `coils/reconcile` reproduces cumulative
+   digests and ledger vectors after rollback and restart.
+4. **Concurrency**: a coordinator-wide reentrant lock serializes adjudicate/activate/commit/rollback
+   compound sections; the WAL additionally uses `BEGIN IMMEDIATE`, `busy_timeout`, and per-store locks.
+5. **Scale budget**: the O(N) pipeline keeps the 4×-points run within 8× time and 4× peak memory.
 
 ## Optional Docker Compose Deployment
 
