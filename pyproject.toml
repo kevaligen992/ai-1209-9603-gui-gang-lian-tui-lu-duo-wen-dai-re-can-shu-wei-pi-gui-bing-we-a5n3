@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anneal-zone-batch"
+version = "0.1.0"
+description = "Cold-rolled silicon steel continuous annealing furnace multi-zone thermal parameter micro-batch aggregation and steady-state verifier"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+anneal-zone-batch = "anneal_zone_batch.cli:main"

@@ -1,0 +1,25 @@
+{
+  "default_micro_batch_size": 8,
+  "zone_nominal_temp_c": {
+    "heating": 820.0,
+    "soaking": 850.0,
+    "slow_cool": 610.0
+  },
+  "zone_temp_span_c": {
+    "heating": 120.0,
+    "soaking": 60.0,
+    "slow_cool": 95.0
+  },
+  "dummy_gap_sentinel": -9999.0,
+  "min_active_weight": 1e-12,
+  "max_gradient_norm": 2.5,
+  "thermal_decay_rate": 0.94,
+  "step_learning_rate": 0.04,
+  "spike_z_limit": 4.5,
+  "cross_coil_drift_limit": 18.0,
+  "parity_abs_tol": 1e-11,
+  "parity_rel_tol": 1e-10,
+  "default_recipe_rev": 1,
+  "http_host": "0.0.0.0",
+  "http_port": 8000
+}
